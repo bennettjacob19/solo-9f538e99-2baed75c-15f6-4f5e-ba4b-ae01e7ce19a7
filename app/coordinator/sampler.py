@@ -47,7 +47,8 @@ class ByteMeter:
                 "budget_exceeded",
                 f"发送 {op}->{shard} 需 {n}B，剩余额度 {self.budget - self.used}B", self)
         self.used += n
-        self.messages.append({"shard": shard, "op": op, "req": n, "resp": 0})
+        self.messages.append({"shard": shard, "op": op, "req": n, "resp": 0,
+                              "seq": None})
 
     def charge_recv(self, n: int, shard: str, op: str):
         if self.used + n > self.budget:
@@ -64,35 +65,49 @@ class ShardClient:
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
 
-    def call(self, meter: ByteMeter, op: str, payload: dict) -> dict:
+    def call(self, meter: ByteMeter, op: str, payload: dict,
+             chan: str = "fg", wire=None, stopped=None) -> dict:
         body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        # 先核通信额度，再排队申请线路：额度失败不占线路、不产生在途请求
         meter.charge_send(len(body), self.name, op)
+        if wire is None:
+            seq = None
+        else:  # 两路合计最多一笔分片请求在途；后台在此处被前台插队
+            seq = wire.acquire(chan, self.name, op, stopped)
         try:
-            resp = requests.post(
-                f"{self.base_url}/api/{op}", data=body,
-                headers={"Content-Type": "application/json",
-                         "Accept-Encoding": "identity"},
-                stream=True, timeout=self.timeout)
-        except requests.RequestException as exc:
-            raise AttemptError("shard_unavailable", f"分片{self.name}不可达: {exc}", meter)
-        try:
-            cl = resp.headers.get("Content-Length")
-            if cl is not None:
-                size = int(cl)
-                if meter.used + size > meter.budget:
-                    raise AttemptError(
-                        "budget_exceeded",
-                        f"分片{self.name}的{op}响应{size}B，剩余额度{meter.budget - meter.used}B",
-                        meter)
-                content = resp.content
-            else:  # 无 Content-Length：限量读取，绝不超过剩余额度
-                content = resp.raw.read(meter.budget - meter.used + 1)
-                if len(content) > meter.budget - meter.used:
-                    raise AttemptError(
-                        "budget_exceeded",
-                        f"分片{self.name}的{op}响应超出剩余额度", meter)
+            try:
+                resp = requests.post(
+                    f"{self.base_url}/api/{op}", data=body,
+                    headers={"Content-Type": "application/json",
+                             "Accept-Encoding": "identity",
+                             "X-Sample-Chan": chan},
+                    stream=True, timeout=self.timeout)
+            except requests.RequestException as exc:
+                raise AttemptError(
+                    "shard_unavailable", f"分片{self.name}不可达: {exc}", meter)
+            try:
+                cl = resp.headers.get("Content-Length")
+                if cl is not None:
+                    size = int(cl)
+                    if meter.used + size > meter.budget:
+                        raise AttemptError(
+                            "budget_exceeded",
+                            f"分片{self.name}的{op}响应{size}B，剩余额度{meter.budget - meter.used}B",
+                            meter)
+                    content = resp.content
+                else:  # 无 Content-Length：限量读取，绝不超过剩余额度
+                    content = resp.raw.read(meter.budget - meter.used + 1)
+                    if len(content) > meter.budget - meter.used:
+                        raise AttemptError(
+                            "budget_exceeded",
+                            f"分片{self.name}的{op}响应超出剩余额度", meter)
+            finally:
+                resp.close()
         finally:
-            resp.close()
+            if wire is not None:
+                # 读完整个响应体（或请求失败）才算这一笔收尾，让出线路
+                wire.release(seq)
+        meter.messages[-1]["seq"] = seq
         meter.charge_recv(len(content), self.name, op)
         if resp.status_code == 503:
             raise AttemptError("shard_unavailable", f"分片{self.name}已挂起(503)", meter)
@@ -121,22 +136,27 @@ class _ShardView:
         return min(self.entries) if self.entries else None
 
 
-def _fetch_page(client: ShardClient, view: _ShardView, meter, prefix, limit):
+def _fetch_page(client: ShardClient, view: _ShardView, meter, prefix, limit,
+                chan="fg", wire=None, stopped=None):
     payload = {"prefix": list(prefix), "limit": int(limit)}
     if view.entries:
         payload["maxw"] = view.min_fetched
-    data = client.call(meter, "top", payload)
+    data = client.call(meter, "top", payload, chan=chan, wire=wire, stopped=stopped)
     view.start, view.end, view.total = data["start"], data["end"], data["total"]
     for w, c in data["entries"]:
         view.entries[int(w)] = view.entries.get(int(w), 0) + int(c)
     view.next = int(data["next"])
 
 
-def distributed_step(clients, prefix, p, budget, rng):
+def distributed_step(clients, prefix, p, budget, rng,
+                     chan: str = "fg", wire=None, stopped=None):
     """执行一步分布式 top-p 采样。
 
     返回 (token, meter)。失败抛 AttemptError，并先把 rng 恢复到进入时
     的状态，保证已确认词号与抽样进度照旧。
+
+    chan/wire/stopped 用于前后台共用线路：每笔分片请求都经 wire 排队，
+    后台在每笔请求前让前台；stopped 置位时等待中的后台请求直接中止。
     """
     meter = ByteMeter(budget)
     rng_state = rng.bit_generator.state
@@ -144,7 +164,8 @@ def distributed_step(clients, prefix, p, budget, rng):
         views = [_ShardView() for _ in clients]
         limit = 1  # 首页只取 1 条：等权/头词九成两组样例一页即可定界
         for client, view in zip(clients, views):
-            _fetch_page(client, view, meter, prefix, limit)
+            _fetch_page(client, view, meter, prefix, limit,
+                        chan=chan, wire=wire, stopped=stopped)
 
         merged = None
         target = None
@@ -170,7 +191,8 @@ def distributed_step(clients, prefix, p, budget, rng):
             for client, view in zip(clients, views):
                 if view.next and (w_star is None or view.next >= w_star):
                     limit = min(max(limit * 4, 2), 4096)
-                    _fetch_page(client, view, meter, prefix, limit)
+                    _fetch_page(client, view, meter, prefix, limit,
+                                chan=chan, wire=wire, stopped=stopped)
                     progressed = True
             if not progressed:
                 raise AttemptError(
@@ -218,7 +240,8 @@ def distributed_step(clients, prefix, p, budget, rng):
             if j < cnt_i:
                 data = clients[i].call(
                     meter, "pick",
-                    {"prefix": list(prefix), "w": w_x, "rank": int(j)})
+                    {"prefix": list(prefix), "w": w_x, "rank": int(j)},
+                    chan=chan, wire=wire, stopped=stopped)
                 return int(data["token"]), meter
             j -= cnt_i
         raise AttemptError("protocol_error", "采样名次越界", meter)

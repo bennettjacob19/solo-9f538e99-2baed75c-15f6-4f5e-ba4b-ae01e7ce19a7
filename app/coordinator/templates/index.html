@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>双分片 top-p 采样演练</title>
+<title>双分片 top-p 采样演练（前后台两路）</title>
 <style>
   :root { color-scheme: light; }
   * { box-sizing: border-box; }
@@ -12,80 +12,126 @@
   header { background: #1f2328; color: #fff; padding: 12px 20px; }
   header h1 { font-size: 17px; margin: 0; }
   header p { margin: 4px 0 0; font-size: 12px; color: #aab; }
-  main { max-width: 1080px; margin: 16px auto; padding: 0 12px; display: grid; gap: 12px; }
+  main { max-width: 1180px; margin: 16px auto; padding: 0 12px; display: grid; gap: 12px; }
   section { background: #fff; border: 1px solid #d8dbe0; border-radius: 8px; padding: 12px 14px; }
   h2 { font-size: 14px; margin: 0 0 10px; }
   label { display: inline-block; margin: 4px 10px 4px 0; font-size: 13px; }
   input, select { font: inherit; padding: 3px 6px; border: 1px solid #c4c9d1; border-radius: 5px; }
-  input[type=text]#prompt { width: 340px; }
-  input[type=number] { width: 110px; }
+  input[type=text] { width: 260px; }
+  input[type=number] { width: 100px; }
   button { font: inherit; padding: 4px 12px; border: 1px solid #1f6feb; background: #1f6feb;
            color: #fff; border-radius: 5px; cursor: pointer; margin: 2px 4px 2px 0; }
   button.ghost { background: #fff; color: #1f6feb; }
   button.warn { background: #fff; color: #b35900; border-color: #b35900; }
+  button.purple { background: #8250df; border-color: #8250df; }
   button:disabled { opacity: .5; cursor: default; }
   .cards { display: flex; gap: 12px; flex-wrap: wrap; }
   .card { flex: 1; min-width: 240px; border: 1px solid #d8dbe0; border-radius: 8px; padding: 10px 12px; }
   .card h3 { margin: 0 0 6px; font-size: 13px; }
   .ok { color: #1a7f37; } .bad { color: #cf222e; } .muted { color: #6e7781; }
-  #seq { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 8px; }
+  .purp { color: #8250df; }
+  #seq, #bgSeq { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 8px; }
   .tok { border: 1px solid #c4c9d1; border-radius: 5px; padding: 2px 6px; background: #eef1f4; }
   .tok.gen { background: #dafbe1; border-color: #4ac26b; }
+  .tok.bggen { background: #f1e8fe; border-color: #a371f7; }
   .tok small { color: #6e7781; margin-right: 3px; }
   table { border-collapse: collapse; width: 100%; font-size: 12.5px; }
   th, td { border: 1px solid #e1e4e8; padding: 4px 6px; text-align: left; vertical-align: top; }
   th { background: #f0f2f5; }
   .err { color: #cf222e; white-space: pre-wrap; word-break: break-all; }
   .msg { color: #57606a; }
+  .badge { display: inline-block; padding: 1px 8px; border-radius: 10px; font-size: 12px; }
+  .badge.fg { background: #ddf4ff; color: #0969da; }
+  .badge.bg { background: #f1e8fe; color: #8250df; }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  @media (max-width: 900px) { .grid2 { grid-template-columns: 1fr; } }
 </style>
 </head>
 <body>
 <header>
-  <h1>双分片 top-p 采样演练</h1>
-  <p>词表分两片，采样端只经进程间消息取权重；序列与同种子整表抽样一致；按次统计消息正文字节，失败不超额。</p>
+  <h1>双分片 top-p 采样演练 — 前台逐词 + 后台续写（单线路插队）</h1>
+  <p>两路采样合计最多一笔分片请求在途；前台续写最多等当前在途的后台请求收尾，本步出词/报错前后台不得再发。后台参数独立、运行期固定，遇分片或额度错误即停并保留已确认词号。</p>
 </header>
 <main>
   <section>
-    <h2>配置</h2>
+    <h2>前台配置（逐词续写用）</h2>
     <div>
       <label>提示词号（≤16 个，逗号/空格分隔）<br>
         <input type="text" id="prompt" placeholder="例如 3 1 4 1 5 9 2 6"></label>
       <label>随机种子<br><input type="number" id="seed" min="0" value="1234"></label>
       <label>top-p<br><input type="number" id="p" min="0.01" max="1" step="0.01" value="0.9"></label>
-      <label>单次尝试通信额度（字节）<br><input type="number" id="budget" min="1" step="1" value="1024"></label>
+      <label>单步通信额度（字节）<br><input type="number" id="budget" min="1" step="1" value="1024"></label>
     </div>
     <div style="margin-top:6px">
       <button id="applyCfg">应用配置</button>
-      <button id="resetSeq" class="ghost">重置序列</button>
-      <span class="muted">改提示词/种子/top-p 会重置已确认序列；只调额度不影响。</span>
+      <button id="resetSeq" class="ghost">重置前台序列</button>
+      <span class="muted">改提示词/种子/top-p 会重置前台已确认序列；只调额度不影响。</span>
     </div>
     <div style="margin-top:6px">
-      <label>词表参数组
-        <select id="wset"></select>
-      </label>
+      <label>词表参数组 <select id="wset"></select></label>
       <button id="applySet" class="ghost">切换参数组</button>
-      <span class="muted">uniform=等权；head90=权重互异、头词九成。切换后序列重置。</span>
+      <span class="muted">uniform=等权；head90=权重互异、头词九成。切换后前台序列重置；后台运行期间锁定。</span>
     </div>
   </section>
 
   <section>
-    <h2>分片（可停/启）</h2>
+    <h2>分片（可停/启）与回包延迟</h2>
     <div class="cards" id="shardCards"></div>
+    <div style="margin-top:8px">
+      <label>延迟下一笔后台分片回包 <input type="number" id="delayMs" min="0" max="60000" step="100" value="1500"> 毫秒</label>
+      <label>每片延迟笔数 <input type="number" id="delayCount" min="1" max="100" value="1"></label>
+      <button id="armDelay" class="purple">武装延迟</button>
+      <button id="clearDelay" class="ghost">解除延迟</button>
+      <span class="muted">延迟在分片进程内真实生效，期间该请求占着唯一线路——此时点前台续写即可观察插队。</span>
+    </div>
   </section>
 
-  <section>
-    <h2>逐词续写</h2>
-    <button id="step1">续写一词</button>
-    <button id="step5" class="ghost">续写 5 词</button>
-    <button id="resend" class="warn">重发最后确认步</button>
-    <span class="muted">重发已确认的一步应原样返回词号、零字节。</span>
-    <div id="seq"></div>
-  </section>
+  <div class="grid2">
+    <section>
+      <h2>前台逐词续写</h2>
+      <button id="step1">续写一词</button>
+      <button id="step5" class="ghost">续写 5 词</button>
+      <button id="resend" class="warn">重发最后确认步</button>
+      <div id="seq"></div>
+    </section>
+
+    <section>
+      <h2>后台续写（独立参数组，运行期间固定）</h2>
+      <div>
+        <label>提示词号<br><input type="text" id="bgPrompt" placeholder="留空表示无提示词"></label>
+        <label>种子<br><input type="number" id="bgSeed" min="0" value="777"></label>
+        <label>top-p<br><input type="number" id="bgP" min="0.01" max="1" step="0.01" value="0.9"></label>
+      </div>
+      <div style="margin-top:4px">
+        <label>单步额度（字节）<br><input type="number" id="bgBudget" min="1" value="1024"></label>
+        <label>续写步数<br><input type="number" id="bgSteps" min="1" max="50" value="6"></label>
+      </div>
+      <div style="margin-top:6px">
+        <button id="bgStart" class="purple">启动后台续写</button>
+        <button id="bgStop" class="warn">停止后台</button>
+        <span id="bgStatus" class="muted"></span>
+      </div>
+      <div id="bgSeq"></div>
+    </section>
+  </div>
 
   <section>
-    <h2>尝试日志（每次尝试实际收发的消息正文字节数）</h2>
+    <h2>线路时间线：两路分片请求实际发出的顺序（序号 = 全局发出次序）</h2>
+    <p class="muted" style="margin:0 0 8px">
+      规则：任意时刻在途至多 1 笔；<span class="badge bg">bg</span> 发请求前若有
+      <span class="badge fg">fg</span> 活动则等待；fg 最多等当前在途的那笔 bg 收尾。
+      当前在途：<span id="inflight" class="muted">无</span>
+    </p>
     <table>
-      <thead><tr><th>步</th><th>结果</th><th>正文字节(实/额)</th><th>消息明细</th><th>错误</th></tr></thead>
+      <thead><tr><th>序号</th><th>通道</th><th>分片</th><th>操作</th><th>发出时刻(s)</th><th>收尾时刻(s)</th><th>耗时(ms)</th></tr></thead>
+      <tbody id="timeline"></tbody>
+    </table>
+  </section>
+
+  <section>
+    <h2>尝试日志（每次尝试实际收发的消息正文字节数；seq 对应时间线序号）</h2>
+    <table>
+      <thead><tr><th>通道/步</th><th>结果</th><th>正文字节(实/额)</th><th>消息明细（含发出序号）</th><th>错误</th></tr></thead>
       <tbody id="attempts"></tbody>
     </table>
   </section>
@@ -118,9 +164,11 @@ function render() {
 
   $('shardCards').innerHTML = state.shards.map(h => {
     const up = h.ok && !h.suspended;
+    const delay = h.ok && h.delay_ms > 0
+      ? `<br>延迟武装 <span class="purp">${h.delay_ms}ms × 剩${h.delay_left}/${h.delay_total} 笔（${h.delay_chan}）</span>` : '';
     const lines = h.ok
       ? `区间 [${h.start}, ${h.end})　词表 ${h.vocab}<br>参数组 ${h.set}　<span class="muted">${h.source}</span><br>` +
-        `状态 <span class="${up ? 'ok' : 'bad'}">${up ? '运行中' : '已挂起(/api 503)'}</span>`
+        `状态 <span class="${up ? 'ok' : 'bad'}">${up ? '运行中' : '已挂起(/api 503)'}</span>${delay}`
       : `状态 <span class="bad">不可达</span><br><span class="err">${h.error || ''}</span>`;
     const btn = h.ok
       ? (h.suspended
@@ -130,21 +178,51 @@ function render() {
     return `<div class="card"><h3>分片 ${h.name}</h3>${lines}<div style="margin-top:6px">${btn}</div></div>`;
   }).join('');
 
-  const seq = c.prompt.map((t, i) =>
+  $('seq').innerHTML = c.prompt.map((t, i) =>
     `<span class="tok"><small>p${i}</small>${t}</span>`).join('') +
     state.confirmed.map((t, i) =>
-    `<span class="tok gen"><small>#${i}</small>${t}</span>`).join('');
-  $('seq').innerHTML = seq || '<span class="muted">（空）</span>';
+    `<span class="tok gen"><small>#${i}</small>${t}</span>`).join('') || '<span class="muted">（空）</span>';
   $('resend').disabled = state.confirmed.length === 0;
 
-  $('attempts').innerHTML = state.attempts.slice().reverse().map(a => {
+  // 后台
+  const bg = state.bg;
+  const bc = bg.config;
+  const running = bg.running;
+  $('bgStart').disabled = running;
+  $('bgStop').disabled = !running;
+  const statusMap = {idle: '空闲', running: '运行中', done: '已完成', error: '出错停止', stopped: '已手动停止'};
+  let st = `状态 <b>${statusMap[bg.status] || bg.status}</b>`;
+  if (bc) st += `　进度 ${bg.confirmed.length}/${bc.steps}　种子 ${bc.seed}　p=${bc.p}　额度 ${bc.budget}B/步`;
+  if (bg.error) st += `<br><span class="err">${bg.error.kind}: ${bg.error.detail}</span>`;
+  $('bgStatus').innerHTML = st;
+  const bgPrompt = bc ? bc.prompt : [];
+  $('bgSeq').innerHTML = bgPrompt.map((t, i) =>
+    `<span class="tok"><small>p${i}</small>${t}</span>`).join('') +
+    bg.confirmed.map((t, i) =>
+    `<span class="tok bggen"><small>#${i}</small>${t}</span>`).join('') || '<span class="muted">（空）</span>';
+
+  // 线路时间线
+  const w = state.wire;
+  $('inflight').innerHTML = w.inflight
+    ? `#${w.inflight.seq} <span class="badge ${w.inflight.chan}">${w.inflight.chan}</span> ${w.inflight.shard}:${w.inflight.op}`
+    : '无';
+  $('timeline').innerHTML = w.timeline.slice().reverse().map(e =>
+    `<tr><td>${e.seq}</td><td><span class="badge ${e.chan}">${e.chan}</span></td>` +
+    `<td>${e.shard}</td><td>${e.op}</td><td>${e.sent}</td><td>${e.done ?? '…'}</td>` +
+    `<td>${e.done ? Math.round((e.done - e.sent) * 1000) : '…'}</td></tr>`).join('')
+    || '<tr><td colspan="7" class="muted">（尚无分片请求）</td></tr>';
+
+  // 两路尝试日志合并，按时间倒序展示（各自带 chan/step）
+  const all = state.attempts.map(a => ({...a, chan: a.chan || 'fg'})).concat(
+    bg.attempts.map(a => ({...a, chan: a.chan || 'bg'})));
+  $('attempts').innerHTML = all.slice().reverse().map(a => {
     const res = a.ok ? (a.cached ? `词号 ${a.token}（缓存重发）` : `词号 ${a.token}`) : '失败';
     const msgs = (a.messages || []).map(m =>
-      `${m.shard}:${m.op} 发${m.req}B/收${m.resp}B`).join('<br>');
+      `#${m.seq ?? '-'} ${m.shard}:${m.op} 发${m.req}B/收${m.resp}B`).join('<br>');
     const err = a.error ? `${a.error.kind}: ${a.error.detail}` : '';
-    return `<tr><td>#${a.step}</td><td>${res}</td><td>${a.bytes} / ${a.budget}</td>` +
-           `<td class="msg">${msgs}</td><td class="err">${err}</td></tr>`;
-  }).join('');
+    return `<tr><td><span class="badge ${a.chan}">${a.chan}</span> #${a.step}</td><td>${res}</td>` +
+           `<td>${a.bytes} / ${a.budget}</td><td class="msg">${msgs}</td><td class="err">${err}</td></tr>`;
+  }).join('') || '<tr><td colspan="5" class="muted">（暂无尝试）</td></tr>';
 }
 
 async function applyCfg() {
@@ -178,12 +256,31 @@ $('resend').onclick = async () => {
 };
 $('applySet').onclick = async () => {
   const r = await api('/api/weightset', {set: $('wset').value});
-  if (!r.ok) alert('切换失败: ' + JSON.stringify(r.results || r.error));
+  if (!r.ok) alert('切换失败: ' + (r.error || JSON.stringify(r.results || '')));
   await refresh();
 };
+$('bgStart').onclick = async () => {
+  const r = await api('/api/bg/start', {
+    prompt: $('bgPrompt').value, seed: +$('bgSeed').value, p: +$('bgP').value,
+    budget: +$('bgBudget').value, steps: +$('bgSteps').value});
+  if (!r.ok) alert('后台启动失败: ' + (r.error || ''));
+  await refresh();
+};
+$('bgStop').onclick = async () => {
+  const r = await api('/api/bg/stop', {});
+  if (!r.ok) alert(r.error || '停止失败');
+  await refresh();
+};
+$('armDelay').onclick = async () => {
+  const r = await api('/api/bg/delay',
+    {ms: +$('delayMs').value, count: +$('delayCount').value});
+  if (!r.ok) alert('延迟武装失败: ' + JSON.stringify(r.results || r.error || ''));
+  await refresh();
+};
+$('clearDelay').onclick = async () => { await api('/api/bg/delay', {ms: 0}); await refresh(); };
 
 refresh();
-setInterval(refresh, 5000);
+setInterval(refresh, 1000);  // 后台运行/插队需要较快刷新
 </script>
 </body>
 </html>
